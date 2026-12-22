@@ -863,6 +863,7 @@ impl Device {
             wgt::PollType::Poll => None,
         };
 
+        let mut timed_out = false;
         // Wait for the submission index if requested.
         if let Some(target_submission_index) = wait_submission_index {
             log::trace!("Device::maintain: waiting for submission index {target_submission_index}");
@@ -879,8 +880,7 @@ impl Device {
                     .wait(self.fence.as_ref(), target_submission_index, wait_timeout)
             };
 
-            // This error match is only about `DeviceErrors`. At this stage we do not care if
-            // the wait succeeded or not, and the `Ok(bool)`` variant is ignored.
+            timed_out = matches!(wait_result, Ok(false));
             if let Err(e) = wait_result {
                 let hal_error: WaitIdleError = self.handle_hal_error(e).into();
                 return (user_closures, Err(hal_error));
@@ -939,9 +939,11 @@ impl Device {
             drop(snatch_guard);
         };
 
-        // Based on the queue empty status, and the current finished submission index, determine
-        // the result of the poll.
-        let result = if queue_empty {
+        // A present may follow the target submission on Metal. A completed
+        // submission alone cannot turn that present's timeout into success.
+        let result = if timed_out {
+            Err(WaitIdleError::Timeout)
+        } else if queue_empty {
             if let Some(wait_submission_index) = wait_submission_index {
                 // Assert to ensure that if we received a queue empty status, the fence shows the
                 // correct value. This is defensive, as this should never be hit.
@@ -5341,8 +5343,13 @@ impl Device {
                 let snatch_guard = self.snatchable_lock.read();
 
                 let maintain_result;
-                (user_callbacks, maintain_result) =
-                    self.maintain(wgt::PollType::wait_indefinitely(), snatch_guard);
+                (user_callbacks, maintain_result) = self.maintain(
+                    wgt::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(core::time::Duration::from_millis(500)),
+                    },
+                    snatch_guard,
+                );
 
                 match maintain_result {
                     // We're happy
@@ -5380,7 +5387,11 @@ impl Device {
                 // https://github.com/gfx-rs/wgpu/issues/4105
 
                 let surface_raw = surface.raw(self.backend()).unwrap();
-                match unsafe { surface_raw.configure(self.raw(), &hal_config) } {
+                let configure = {
+                    let _commands = self.command_indices.write();
+                    unsafe { surface_raw.configure(self.raw(), &hal_config) }
+                };
+                match configure {
                     Ok(()) => (),
                     Err(error) => {
                         break 'error match error {

@@ -241,6 +241,8 @@ impl<T> PollType<T> {
 /// Error states after a device poll.
 #[derive(Debug)]
 pub enum PollError {
+    /// A GPU wait or fence query failed.
+    DeviceLost,
     /// The requested Wait timed out before the submission was completed.
     Timeout,
     /// The requested Wait was given a wrong submission index.
@@ -252,6 +254,7 @@ pub enum PollError {
 impl fmt::Display for PollError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PollError::DeviceLost => f.write_str("The device was lost while polling."),
             PollError::Timeout => {
                 f.write_str("The requested Wait timed out before the submission was completed.")
             }

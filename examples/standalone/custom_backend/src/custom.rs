@@ -282,6 +282,11 @@ impl DeviceInterface for CustomDevice {
         unimplemented!()
     }
 
+    fn is_lost(&self) -> bool {
+        // This example has no physical device.
+        false
+    }
+
     fn get_internal_counters(&self) -> wgpu::InternalCounters {
         unimplemented!()
     }
@@ -381,7 +386,7 @@ impl QueueInterface for CustomQueue {
         unimplemented!()
     }
 
-    fn present(&self, _detail: &wgpu::custom::DispatchSurfaceOutputDetail) {
+    fn present(&self, _detail: &wgpu::custom::DispatchSurfaceOutputDetail) -> wgpu::SurfaceStatus {
         unimplemented!()
     }
 }

@@ -77,9 +77,9 @@ version = "30.0.2"
 authors = ["gfx-rs developers"]
 
 [workspace.dependencies]
-naga = { version = "30.0.0", path = "./naga" }
+naga = { version = "=30.0.2" }
 naga-test = { path = "./naga-test" }
-naga-types = { version = "30.0.0", path = "./naga-types" }
+naga-types = { version = "=30.0.2" }
 wgpu = { version = "30.0.0", path = "./wgpu", default-features = false, features = [
     "std",
     "serde",
@@ -95,7 +95,7 @@ wgpu = { version = "30.0.0", path = "./wgpu", default-features = false, features
 wgpu-core = { version = "30.0.0", path = "./wgpu-core" }
 wgpu-hal = { version = "30.0.0", path = "./wgpu-hal" }
 wgpu-macros = { version = "30.0.0", path = "./wgpu-macros" }
-wgpu-naga-bridge = { version = "30.0.0", path = "./wgpu-naga-bridge" }
+wgpu-naga-bridge = { version = "=30.0.2" }
 wgpu-test = { version = "30.0.0", path = "./tests" }
 wgpu-types = { version = "30.0.0", path = "./wgpu-types", default-features = false }
 
@@ -104,10 +104,10 @@ wgpu-types = { version = "30.0.0", path = "./wgpu-types", default-features = fal
 # are allowed through though.
 hlsl-snapshots = { path = "naga/hlsl-snapshots" }
 
-wgpu-core-deps-windows-linux-android = { version = "30.0.0", path = "./wgpu-core/platform-deps/windows-linux-android" }
-wgpu-core-deps-apple = { version = "30.0.0", path = "./wgpu-core/platform-deps/apple" }
-wgpu-core-deps-wasm = { version = "30.0.0", path = "./wgpu-core/platform-deps/wasm" }
-wgpu-core-deps-emscripten = { version = "30.0.0", path = "./wgpu-core/platform-deps/emscripten" }
+wgpu-core-deps-windows-linux-android = { version = "=30.0.2" }
+wgpu-core-deps-apple = { version = "=30.0.2" }
+wgpu-core-deps-wasm = { version = "=30.0.2" }
+wgpu-core-deps-emscripten = { version = "=30.0.2" }
 
 anyhow = { version = "1.0.87", default-features = false }
 approx = "0.5"
@@ -330,6 +330,18 @@ ndk-sys = "0.6"
 # These overrides allow our examples to explicitly depend on release crates
 [patch.crates-io]
 wgpu = { path = "./wgpu" }
+wgpu-types = { path = "./wgpu-types" }
+wgpu-hal = { path = "./wgpu-hal" }
+wgpu-core = { path = "./wgpu-core" }
+# Keep in-tree checks local. Downstream roots use registry siblings so
+# patching only the four runtime crates does not split Naga or HAL types.
+naga = { path = "./naga" }
+naga-types = { path = "./naga-types" }
+wgpu-naga-bridge = { path = "./wgpu-naga-bridge" }
+wgpu-core-deps-windows-linux-android = { path = "./wgpu-core/platform-deps/windows-linux-android" }
+wgpu-core-deps-apple = { path = "./wgpu-core/platform-deps/apple" }
+wgpu-core-deps-wasm = { path = "./wgpu-core/platform-deps/wasm" }
+wgpu-core-deps-emscripten = { path = "./wgpu-core/platform-deps/emscripten" }
 
 env_logger = { version = "0.11", git = "https://github.com/rust-cli/env_logger.git", rev = "d550741" }
 libtest-mimic = { version = "0.8", git = "https://github.com/cwfitzgerald/libtest-mimic.git", rev = "9979b3c" }

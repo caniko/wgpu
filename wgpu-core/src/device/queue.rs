@@ -278,7 +278,11 @@ impl Drop for Queue {
 
         // On Vulkan, pending presents are not tracked by fences.
         // wait_for_idle covers both fence-tracked submissions and pending presents.
-        match unsafe { self.raw.wait_for_idle() } {
+        let idle = {
+            let _commands = self.device.command_indices.write();
+            unsafe { self.raw.wait_for_idle() }
+        };
+        match idle {
             Ok(()) => {}
             Err(hal::DeviceError::Lost) => {
                 self.device.handle_hal_error(hal::DeviceError::Lost);

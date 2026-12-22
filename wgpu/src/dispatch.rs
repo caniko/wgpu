@@ -215,6 +215,7 @@ pub trait DeviceInterface: CommonTraits {
     unsafe fn stop_graphics_debugger_capture(&self);
 
     fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError>;
+    fn is_lost(&self) -> bool;
 
     fn get_internal_counters(&self) -> crate::InternalCounters;
     fn generate_allocator_report(&self) -> Option<crate::AllocatorReport>;
@@ -262,7 +263,7 @@ pub trait QueueInterface: CommonTraits {
 
     fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas);
 
-    fn present(&self, detail: &DispatchSurfaceOutputDetail);
+    fn present(&self, detail: &DispatchSurfaceOutputDetail) -> crate::SurfaceStatus;
 }
 
 pub trait ShaderModuleInterface: CommonTraits {

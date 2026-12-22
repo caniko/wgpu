@@ -22,6 +22,7 @@ end of the VS buffer table.
 )]
 mod adapter;
 mod command;
+mod completion;
 mod conv;
 mod device;
 mod library_from_metallib;
@@ -56,7 +57,7 @@ use objc2_metal::{
     MTLTriangleFillMode, MTLWinding,
 };
 use objc2_quartz_core::CAMetalLayer;
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 
 #[derive(Clone, Debug)]
 pub struct Api;
@@ -480,6 +481,8 @@ impl Queue {
         Self {
             shared: Arc::new(QueueShared {
                 raw,
+                active_fence: Default::default(),
+                present_failed: Arc::default(),
                 command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
                 pending_waits: Mutex::new(Vec::new()),
                 pending_signals: Mutex::new(Vec::new()),
@@ -487,6 +490,17 @@ impl Queue {
             }),
             timestamp_period,
         }
+    }
+
+    /// Wait for Metal's separate presentation command buffers, not for scanout.
+    /// Stop presenting before calling this. A submission fence alone does not
+    /// cover these buffers. Returns `Ok(false)` on timeout.
+    pub fn wait_for_presentations(
+        &self,
+        timeout: core::time::Duration,
+    ) -> Result<bool, crate::DeviceError> {
+        let fence = Arc::clone(&self.shared.active_fence.lock());
+        fence.wait(None, Some(timeout))
     }
 
     pub fn as_raw(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
@@ -618,6 +632,8 @@ struct Relay {
 #[derive(Debug)]
 pub struct QueueShared {
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    active_fence: Mutex<Arc<completion::Completion>>,
+    present_failed: Arc<atomic::AtomicBool>,
     // Tracks command buffers created via `CommandEncoder::begin_encoding` that
     // have not yet been submitted or discarded. Used to proactively fail
     // before hitting Metal's `maxCommandBufferCount`.
@@ -685,6 +701,16 @@ impl crate::Queue for Queue {
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         autoreleasepool(|_| {
+            {
+                let mut active = self.shared.active_fence.lock();
+                if self.shared.present_failed.load(atomic::Ordering::Acquire) {
+                    return Err(crate::DeviceError::Lost);
+                }
+                if !Arc::ptr_eq(&active, &signal_fence.sync) {
+                    signal_fence.sync.bind(&self.shared.present_failed);
+                    *active = Arc::clone(&signal_fence.sync);
+                }
+            }
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
             //
@@ -713,8 +739,6 @@ impl crate::Queue for Queue {
                 let mut waits = self.shared.pending_waits.lock();
                 if relay.is_some() || !waits.is_empty() {
                     let _commit_guard = relay.map(|r| r.commit_lock.lock());
-                    // We do not bother adjusting `command_buffer_created_not_submitted`
-                    // because we immediately commit this buffer.
                     let wait_cb = self
                         .shared
                         .raw
@@ -730,37 +754,25 @@ impl crate::Queue for Queue {
                             .fetch_add(1, atomic::Ordering::AcqRel);
                         wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
                     }
+                    // This buffer must succeed before the following batch can
+                    // advance the fence, but signals no fence value on its own.
+                    let block = signal_fence.sync.handler(0, 1);
+                    unsafe { wait_cb.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
                     wait_cb.commit();
                 }
             }
 
-            let extra_command_buffer = {
-                let fence_sync = Arc::clone(&signal_fence.sync);
-                let block = block2::RcBlock::new(move |_cmd_buf| {
-                    *fence_sync.0.lock() = signal_value;
-                    fence_sync.1.notify_all();
-                });
+            let raw = match command_buffers.last() {
+                Some(&cmd_buf) => cmd_buf.raw.clone(),
+                None => self
+                    .shared
+                    .raw
+                    .commandBufferWithUnretainedReferences()
+                    .ok_or(crate::DeviceError::Lost)?,
+            };
 
-                let raw = match command_buffers.last() {
-                    Some(&cmd_buf) => cmd_buf.raw.clone(),
-                    None => {
-                        // We do not bother adjusting `command_buffer_created_not_submitted`
-                        // because we immediately commit this buffer.
-                        self.shared
-                            .raw
-                            .commandBufferWithUnretainedReferences()
-                            .ok_or(crate::DeviceError::Lost)?
-                    }
-                };
+            {
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
-                unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
-
-                signal_fence.maintain();
-                signal_fence
-                    .pending_command_buffers
-                    .write()
-                    .push((signal_value, raw.clone()));
-
                 if let Some(shared_event) = &signal_fence.shared_event {
                     raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
                 }
@@ -773,15 +785,17 @@ impl crate::Queue for Queue {
                         raw.encodeSignalEvent_value(event.as_ref(), value);
                     }
                 }
+            }
 
-                // only return an extra one if it's extra
-                match command_buffers.last() {
-                    Some(_) => None,
-                    None => Some(raw),
-                }
-            };
-
+            let block = signal_fence
+                .sync
+                .handler(signal_value, command_buffers.len().max(1));
             for cmd_buffer in command_buffers {
+                unsafe {
+                    cmd_buffer
+                        .raw
+                        .addCompletedHandler(block2::RcBlock::as_ptr(&block))
+                };
                 cmd_buffer.raw.commit();
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
@@ -793,7 +807,8 @@ impl crate::Queue for Queue {
                 debug_assert!(previous > 0);
             }
 
-            if let Some(raw) = extra_command_buffer {
+            if command_buffers.is_empty() {
+                unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
                 raw.commit();
             }
             Ok(())
@@ -803,11 +818,15 @@ impl crate::Queue for Queue {
         &self,
         _surface: &Surface,
         texture: SurfaceTexture,
-    ) -> Result<(), crate::SurfaceError> {
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
         autoreleasepool(|_| {
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
-            let command_buffer = self.shared.raw.commandBuffer().unwrap();
+            let command_buffer = self
+                .shared
+                .raw
+                .commandBuffer()
+                .ok_or(crate::DeviceError::Lost)?;
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
@@ -815,14 +834,17 @@ impl crate::Queue for Queue {
                 command_buffer.presentDrawable(&texture.drawable);
             }
 
+            let fence = Arc::clone(&self.shared.active_fence.lock());
+            let block = fence.handler_for(fence.begin_present());
+            unsafe { command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
             command_buffer.commit();
 
             if texture.present_with_transaction {
                 command_buffer.waitUntilScheduled();
                 texture.drawable.present();
             }
-        });
-        Ok(())
+            Ok(crate::PresentStatus::Good)
+        })
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {
@@ -831,12 +853,21 @@ impl crate::Queue for Queue {
 
     unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
         autoreleasepool(|_| {
-            let command_buffer = self.shared.raw.commandBuffer().unwrap();
+            let command_buffer = self
+                .shared
+                .raw
+                .commandBuffer()
+                .ok_or(crate::DeviceError::Lost)?;
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) wait_for_idle")));
             command_buffer.commit();
             command_buffer.waitUntilCompleted();
-        });
-        Ok(())
+            if command_buffer.status() != MTLCommandBufferStatus::Completed {
+                return Err(crate::DeviceError::Lost);
+            }
+            let fence = Arc::clone(&self.shared.active_fence.lock());
+            fence.wait(None, None)?;
+            Ok(())
+        })
     }
 }
 
@@ -1252,16 +1283,28 @@ unsafe impl Sync for QuerySet {}
 
 #[derive(Debug)]
 pub struct Fence {
-    sync: Arc<(Mutex<crate::FenceValue>, Condvar)>,
-    /// The pending fence values have to be ascending.
-    pending_command_buffers: RwLock<Vec<PendingCommandBuffer>>,
+    sync: Arc<completion::Completion>,
     shared_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
 }
 
-type PendingCommandBuffer = (
-    crate::FenceValue,
-    Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-);
+type CompletionHandler = block2::RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLCommandBuffer>>)>;
+
+impl completion::Completion {
+    fn handler(self: &Arc<Self>, value: crate::FenceValue, count: usize) -> CompletionHandler {
+        self.handler_for(self.begin(value, count))
+    }
+
+    fn handler_for(self: &Arc<Self>, ticket: usize) -> CompletionHandler {
+        let sync = Arc::clone(self);
+        block2::RcBlock::new(
+            move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal keeps the command buffer alive during its callback.
+                let status = unsafe { buffer.as_ref() }.status();
+                sync.finish(ticket, status == MTLCommandBufferStatus::Completed);
+            },
+        )
+    }
+}
 
 impl crate::DynFence for Fence {}
 
@@ -1269,27 +1312,6 @@ unsafe impl Send for Fence {}
 unsafe impl Sync for Fence {}
 
 impl Fence {
-    fn get_latest(&self) -> crate::FenceValue {
-        let mut max_value = *self.sync.0.lock();
-        let pending_command_buffers = self.pending_command_buffers.read();
-        for &(value, ref cmd_buf) in pending_command_buffers.iter() {
-            match cmd_buf.status() {
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => {
-                    max_value = value;
-                }
-                _ => {}
-            }
-        }
-        max_value
-    }
-
-    fn maintain(&self) {
-        let latest = self.get_latest();
-        self.pending_command_buffers
-            .write()
-            .retain(|&(value, _)| value > latest);
-    }
-
     pub fn raw_shared_event(&self) -> Option<&ProtocolObject<dyn MTLSharedEvent>> {
         self.shared_event.as_deref()
     }

@@ -1790,6 +1790,11 @@ impl Global {
         device.configure_surface(&surface, config)
     }
 
+    /// Returns whether the device was lost or destroyed.
+    pub fn device_is_lost(&self, device_id: DeviceId) -> bool {
+        !self.hub.devices.get(device_id).is_valid()
+    }
+
     /// Check `device_id` for freeable resources and completed buffer mappings.
     ///
     /// Return `queue_empty` indicating whether there are more queue submissions still in flight.

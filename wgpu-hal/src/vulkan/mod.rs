@@ -214,9 +214,11 @@ pub struct Instance {
     shared: Arc<InstanceShared>,
 }
 
+type SwapchainSlot = RwLock<Option<Box<dyn swapchain::Swapchain>>>;
+
 #[expect(missing_debug_implementations, reason = "TODO?")]
 pub struct Surface {
-    swapchain: RwLock<Option<Box<dyn swapchain::Swapchain>>>,
+    swapchain: Arc<SwapchainSlot>,
     inner: Box<dyn swapchain::Surface>,
 }
 
@@ -245,6 +247,24 @@ impl Surface {
                 .downcast_ref::<swapchain::NativeSwapchain>()?
                 .as_raw(),
         )
+    }
+
+    /// Wait for the native swapchain's external acquire signal, not for rendering
+    /// or presentation. Stop acquiring first. Returns `Ok(false)` on timeout.
+    pub fn wait_for_acquire(
+        &self,
+        timeout: core::time::Duration,
+    ) -> Result<bool, crate::SurfaceError> {
+        let start = std::time::Instant::now();
+        let Some(mut write) = self.swapchain.try_write_for(timeout) else {
+            return Ok(false);
+        };
+        let native = write
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+            .ok_or(crate::SurfaceError::Other("No native Vulkan swapchain"))?;
+        let timeout = timeout.saturating_sub(start.elapsed());
+        Ok(native.wait_for_acquire(timeout.as_nanos().min(u128::from(u64::MAX - 1)) as u64)?)
     }
 
     /// Set the present timing information which will be used for the next [presentation](crate::Queue::present()) of this surface,
@@ -346,6 +366,7 @@ struct PrivateCapabilities {
     texture_s8: bool,
     /// Ability to present contents to any screen. Only needed to work around broken platform configurations.
     can_present: bool,
+    present_fences: bool,
     non_coherent_map_mask: wgt::BufferAddress,
     multi_draw_indirect: bool,
     max_draw_indirect_count: u32,
@@ -510,6 +531,7 @@ struct DeviceShared {
     instance: Arc<InstanceShared>,
     physical_device: vk::PhysicalDevice,
     enabled_extensions: Vec<&'static CStr>,
+    surfaces: Mutex<Vec<alloc::sync::Weak<SwapchainSlot>>>,
     extension_fns: DeviceExtensionFunctions,
     vendor_id: u32,
     pipeline_cache_validation_key: [u8; 16],
@@ -566,6 +588,38 @@ pub struct Device {
     // Struct members are dropped from first to last, put the Device last to ensure that
     // all resources that depends on it are destroyed before it like the mem_allocator
     shared: Arc<DeviceShared>,
+}
+
+impl Device {
+    /// Drain the native acquire and presentation fences for every configured surface.
+    /// Stop WSI and finish rendering first. Returns the number of drained surfaces,
+    /// or `None` on timeout. A new acquire invalidates that surface's drain.
+    pub fn wait_for_presentations(
+        &self,
+        timeout: core::time::Duration,
+    ) -> Result<Option<usize>, crate::SurfaceError> {
+        let start = std::time::Instant::now();
+        let Some(surfaces) = self.shared.surfaces.try_lock_for(timeout) else {
+            return Ok(None);
+        };
+        let mut count = 0;
+        for surface in surfaces.iter().filter_map(alloc::sync::Weak::upgrade) {
+            // Configure takes the surface before the registry. Never block on
+            // that lock while holding the registry in the opposite order.
+            let Some(mut slot) = surface.try_write() else {
+                return Ok(None);
+            };
+            let native = slot
+                .as_mut()
+                .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+                .ok_or(crate::SurfaceError::Other("No native Vulkan swapchain"))?;
+            if !native.drain(&self.shared, timeout.saturating_sub(start.elapsed()))? {
+                return Ok(None);
+            }
+            count += 1;
+        }
+        Ok(Some(count))
+    }
 }
 
 impl Drop for Device {
@@ -1500,7 +1554,7 @@ impl crate::Queue for Queue {
         &self,
         surface: &Surface,
         texture: SurfaceTexture,
-    ) -> Result<(), crate::SurfaceError> {
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
         let mut swapchain = surface.swapchain.write();
 
         unsafe { swapchain.as_mut().unwrap().present(self, texture) }

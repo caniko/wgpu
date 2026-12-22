@@ -1824,7 +1824,7 @@ impl crate::Queue for Queue {
         &self,
         surface: &Surface,
         _texture: Texture,
-    ) -> Result<(), crate::SurfaceError> {
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
         let mut swapchain = surface.swap_chain.write();
         let sc = swapchain.as_mut().unwrap();
         sc.acquired_count -= 1;
@@ -1842,7 +1842,7 @@ impl crate::Queue for Queue {
             .ok()
             .into_device_result("Present")?;
 
-        Ok(())
+        Ok(crate::PresentStatus::Good)
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {

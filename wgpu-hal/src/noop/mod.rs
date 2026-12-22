@@ -285,8 +285,8 @@ impl crate::Queue for Context {
         &self,
         surface: &Context,
         texture: Resource,
-    ) -> Result<(), crate::SurfaceError> {
-        Ok(())
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
+        Ok(crate::PresentStatus::Good)
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {

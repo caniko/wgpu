@@ -256,6 +256,10 @@ pub mod gles;
 /// Metal API internals.
 #[cfg(metal)]
 pub mod metal;
+// Exercise the callback ordering logic on native CI without a Metal runtime.
+#[cfg(all(test, native, any_backend, not(metal)))]
+#[path = "metal/completion.rs"]
+mod metal_completion;
 /// A dummy API implementation.
 // TODO(https://github.com/gfx-rs/wgpu/issues/7120): this should have a cfg
 pub mod noop;
@@ -1320,7 +1324,7 @@ pub trait Queue: WasmNotSendSync {
         &self,
         surface: &<Self::A as Api>::Surface,
         texture: <Self::A as Api>::SurfaceTexture,
-    ) -> Result<(), SurfaceError>;
+    ) -> Result<PresentStatus, SurfaceError>;
     /// Block until all previously submitted work on this queue has completed,
     /// including any pending presentations.
     ///
@@ -2170,6 +2174,15 @@ pub struct AcquiredSurfaceTexture<A: Api> {
     /// the surface properties exactly, but can still be used to present
     /// to the surface successfully.
     pub suboptimal: bool,
+}
+
+/// Immediate result of a successful [`Queue::present`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentStatus {
+    /// The swapchain still matches the surface.
+    Good,
+    /// The image was accepted, but the swapchain should be reconfigured.
+    Suboptimal,
 }
 
 /// An open connection to a device and a queue.

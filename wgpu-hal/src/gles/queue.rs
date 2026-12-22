@@ -1959,8 +1959,9 @@ impl crate::Queue for super::Queue {
         &self,
         surface: &super::Surface,
         texture: super::Texture,
-    ) -> Result<(), crate::SurfaceError> {
-        unsafe { surface.present(texture, &self.shared.context) }
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
+        unsafe { surface.present(texture, &self.shared.context) }?;
+        Ok(crate::PresentStatus::Good)
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {

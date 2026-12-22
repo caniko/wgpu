@@ -92,8 +92,16 @@ impl Device {
     /// other threads could submit new work at any time.)
     ///
     /// When running on WebGPU, this is a no-op. `Device`s are automatically polled.
+    /// A failed native wait or fence query returns [`crate::PollError::DeviceLost`].
     pub fn poll(&self, poll_type: PollType) -> Result<crate::PollStatus, crate::PollError> {
         self.inner.poll(poll_type.map_index(|s| s.index))
+    }
+
+    /// Whether loss or explicit destruction has been observed. This does not poll
+    /// the device or replace its loss callback. WebGPU reports loss asynchronously.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.inner.is_lost()
     }
 
     /// The [features][Features] which can be used on this device.

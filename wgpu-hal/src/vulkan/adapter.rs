@@ -54,6 +54,7 @@ pub struct PhysicalDeviceFeatures {
 
     /// Features provided by `VK_EXT_robustness2`.
     robustness2: Option<vk::PhysicalDeviceRobustness2FeaturesEXT<'static>>,
+    swapchain_maintenance: Option<vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT<'static>>,
 
     /// Features provided by `VK_KHR_multiview`, promoted to Vulkan 1.1.
     multiview: Option<vk::PhysicalDeviceMultiviewFeaturesKHR<'static>>,
@@ -169,6 +170,9 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.robustness2 {
+            info = info.push_next(feature);
+        }
+        if let Some(feature) = &mut self.swapchain_maintenance {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.multiview {
@@ -398,6 +402,12 @@ impl PhysicalDeviceFeatures {
             } else {
                 None
             },
+            swapchain_maintenance: enabled_extensions
+                .contains(&ext::swapchain_maintenance1::NAME)
+                .then(|| {
+                    vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
+                        .swapchain_maintenance1(true)
+                }),
             robustness2: if enabled_extensions.contains(&ext::robustness2::NAME) {
                 Some(
                     vk::PhysicalDeviceRobustness2FeaturesEXT::default()
@@ -2033,6 +2043,15 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
+            if self.extensions.contains(&ext::surface_maintenance1::NAME)
+                && capabilities.supports_extension(ext::swapchain_maintenance1::NAME)
+            {
+                let next = features
+                    .swapchain_maintenance
+                    .insert(vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default());
+                features2 = features2.push_next(next);
+            }
+
             if capabilities.supports_extension(ext::descriptor_indexing::NAME) {
                 let next = features
                     .descriptor_indexing
@@ -2393,12 +2412,12 @@ impl super::Instance {
         let private_caps = super::PrivateCapabilities {
             image_view_usage: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
                 || phd_capabilities.supports_extension(khr::maintenance2::NAME),
-            timeline_semaphores: match phd_features.timeline_semaphore {
-                Some(features) => features.timeline_semaphore == vk::TRUE,
-                None => phd_features
+            // The proprietary PowerVR driver can return from vkWaitSemaphores
+            // before the counter has reached the requested value (#10992).
+            timeline_semaphores: !phd_capabilities.is_driver(vk::DriverId::IMAGINATION_PROPRIETARY)
+                && phd_features
                     .timeline_semaphore
                     .is_some_and(|ext| ext.timeline_semaphore != 0),
-            },
             texture_d24: supports_format(
                 &self.shared.raw,
                 phd,
@@ -2424,6 +2443,9 @@ impl super::Instance {
             max_draw_indirect_count: phd_capabilities.properties.limits.max_draw_indirect_count,
             non_coherent_map_mask: phd_capabilities.properties.limits.non_coherent_atom_size - 1,
             can_present: true,
+            present_fences: phd_features
+                .swapchain_maintenance
+                .is_some_and(|f| f.swapchain_maintenance1 == vk::TRUE),
             //TODO: make configurable
             robust_buffer_access: phd_features.core.robust_buffer_access != 0,
             robust_image_access: match phd_features.robustness2 {
@@ -2514,7 +2536,7 @@ impl super::Adapter {
     }
 
     pub fn required_device_extensions(&self, features: wgt::Features) -> Vec<&'static CStr> {
-        let (supported_extensions, unsupported_extensions) = self
+        let (mut supported_extensions, unsupported_extensions) = self
             .phd_capabilities
             .get_required_extensions(features)
             .iter()
@@ -2526,6 +2548,10 @@ impl super::Adapter {
             log::debug!("Missing extensions: {unsupported_extensions:?}");
         }
 
+        if self.private_caps.present_fences && supported_extensions.contains(&khr::swapchain::NAME)
+        {
+            supported_extensions.push(ext::swapchain_maintenance1::NAME);
+        }
         log::debug!("Supported extensions: {supported_extensions:?}");
         supported_extensions
     }
@@ -2911,6 +2937,7 @@ impl super::Adapter {
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,
             enabled_extensions: enabled_extensions.into(),
+            surfaces: Default::default(),
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,

@@ -131,7 +131,11 @@ impl Fence {
         let last_completed = self.last_completed.load(Ordering::Acquire);
 
         if self.fence_behavior.is_auto_finish() {
-            return Ok(last_completed >= wait_value);
+            return if last_completed >= wait_value {
+                Ok(true)
+            } else {
+                Err(crate::DeviceError::Unexpected)
+            };
         }
 
         // We already know this fence has been signalled to that value. Return signalled.
@@ -146,7 +150,12 @@ impl Fence {
 
         let Some(gl_fence) = gl_fence else {
             log::warn!("Tried to wait for {wait_value} but that value has not been signalled yet");
-            return Ok(false);
+            // The fence can disappear if maintenance completed it concurrently.
+            return if self.satisfied(wait_value) {
+                Ok(true)
+            } else {
+                Err(crate::DeviceError::Unexpected)
+            };
         };
 
         // clone to show we're using the fence
@@ -165,12 +174,21 @@ impl Fence {
 
         drop(sync);
 
+        self.finish_wait(status, fence_value)
+    }
+
+    fn finish_wait(
+        &self,
+        status: u32,
+        fence_value: crate::FenceValue,
+    ) -> Result<bool, crate::DeviceError> {
         let signalled = match status {
             glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => true,
-            glow::TIMEOUT_EXPIRED | glow::WAIT_FAILED => false,
+            glow::TIMEOUT_EXPIRED => false,
+            glow::WAIT_FAILED => return Err(crate::DeviceError::Lost),
             _ => {
                 log::warn!("Unexpected result from client_wait_sync: {status}");
-                false
+                return Err(crate::DeviceError::Unexpected);
             }
         };
 
@@ -194,5 +212,25 @@ impl Fence {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_successful_waits_advance_the_fence() {
+        let fence = Fence::new(&wgt::GlBackendOptions::default());
+        assert_eq!(fence.finish_wait(glow::CONDITION_SATISFIED, 2), Ok(true));
+        assert_eq!(fence.finish_wait(glow::ALREADY_SIGNALED, 1), Ok(true));
+        assert!(fence.satisfied(2));
+        assert_eq!(fence.finish_wait(glow::TIMEOUT_EXPIRED, 3), Ok(false));
+        assert_eq!(
+            fence.finish_wait(glow::WAIT_FAILED, 3),
+            Err(crate::DeviceError::Lost)
+        );
+        assert_eq!(fence.finish_wait(0, 3), Err(crate::DeviceError::Unexpected));
+        assert!(!fence.satisfied(3));
     }
 }

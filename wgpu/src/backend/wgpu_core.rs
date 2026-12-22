@@ -1913,17 +1913,15 @@ impl dispatch::DeviceInterface for CoreDevice {
         };
     }
 
-    fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
-        match self.context.0.device_poll(self.id, poll_type) {
-            Ok(status) => Ok(status),
-            Err(err) => {
-                if let Some(poll_error) = err.to_poll_error() {
-                    return Err(poll_error);
-                }
+    fn is_lost(&self) -> bool {
+        self.context.0.device_is_lost(self.id)
+    }
 
-                self.context.handle_error_fatal(err, "Device::poll")
-            }
-        }
+    fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
+        self.context
+            .0
+            .device_poll(self.id, poll_type)
+            .map_err(Into::into)
     }
 
     fn get_internal_counters(&self) -> crate::InternalCounters {
@@ -2151,13 +2149,17 @@ impl dispatch::QueueInterface for CoreQueue {
         )
     }
 
-    fn present(&self, detail: &dispatch::DispatchSurfaceOutputDetail) {
+    fn present(&self, detail: &dispatch::DispatchSurfaceOutputDetail) -> crate::SurfaceStatus {
         let detail = detail.as_core();
         match self.context.0.surface_present(detail.surface_id) {
-            Ok(_status) => (),
+            Ok(status) => status,
+            Err(wgc::present::SurfaceError::Device(wgc::device::DeviceError::Lost)) => {
+                crate::SurfaceStatus::Lost
+            }
             Err(err) => {
                 self.context
                     .handle_error_nolabel(&self.error_sink, err, "Queue::present");
+                crate::SurfaceStatus::Validation
             }
         }
     }

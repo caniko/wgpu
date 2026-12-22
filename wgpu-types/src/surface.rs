@@ -996,16 +996,16 @@ impl<V: Clone> SurfaceConfiguration<V> {
     }
 }
 
-/// Status of the received surface image.
+/// Synchronous result of acquiring or presenting a surface image.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceStatus {
     /// No issues.
     Good,
     /// The swap chain is operational, but it does no longer perfectly
     /// match the surface. A re-configuration is needed.
     Suboptimal,
-    /// Unable to get the next frame, timed out.
+    /// Acquiring or presenting the image timed out.
     ///
     /// Try reconfiguring your surface.
     Timeout,
@@ -1017,10 +1017,9 @@ pub enum SurfaceStatus {
     ///
     /// Try reconfiguring your surface.
     Outdated,
-    /// The surface under the swap chain is lost.
+    /// The surface or its device has been lost.
     Lost,
-    /// `Surface::get_current_texture` has hit a validation error which was caught
-    /// by a error scope.
+    /// An error was reported to the device's error handler or error scope.
     Validation,
 }
 

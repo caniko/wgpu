@@ -715,15 +715,36 @@ impl Surface {
             .get(&backend)
             .map(|surface| surface.as_ref())
     }
+    fn take_presentation(&self) -> Option<Arc<Device>> {
+        let mut present = self.presentation.lock().take()?;
+        present.destroy_acquired_texture();
+        let device = present.device;
+        let result = device.poll(wgt::PollType::Wait {
+            submission_index: None,
+            timeout: cfg!(all(
+                feature = "std",
+                any(target_os = "android", target_os = "ios")
+            ))
+            .then_some(core::time::Duration::from_millis(500)),
+        });
+        #[cfg(all(feature = "std", any(target_os = "android", target_os = "ios")))]
+        if matches!(result, Err(crate::device::WaitIdleError::Timeout)) {
+            // The window may die as soon as Drop returns. Neither freeing in-use
+            // resources nor unwinding through a native lifecycle callback is safe.
+            log::error!("GPU work still in flight at mobile surface destruction");
+            std::process::abort();
+        }
+        let _ = result;
+        Some(device)
+    }
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        if let Some(present) = self.presentation.lock().take() {
-            for (&backend, surface) in &self.surface_per_backend {
-                if backend == present.device.backend() {
-                    unsafe { surface.unconfigure(present.device.raw()) };
-                }
+        if let Some(device) = self.take_presentation() {
+            if let Some(surface) = self.raw(device.backend()) {
+                let _commands = device.command_indices.write();
+                unsafe { surface.unconfigure(device.raw()) };
             }
         }
     }
