@@ -375,13 +375,17 @@ impl Queue {
     /// Should be called after any work on the texture is submitted via [`Queue::submit`].
     /// If no work was submitted, the texture will be cleared automatically before presenting.
     ///
+    /// Returns the synchronous status of the presentation request. A successful request
+    /// does not imply that the GPU has finished or that the image was displayed.
+    /// On WebGPU, presentation is automatic and this returns [`SurfaceStatus::Good`].
+    ///
     /// # Platform dependent behavior
     ///
     /// On Wayland, `present` will attach a `wl_buffer` to the underlying `wl_surface` and commit the new surface
     /// state. If it is desired to do things such as request a frame callback, scale the surface using the viewporter
     /// or synchronize other double buffered state, then these operations should be done before the call to `present`.
-    pub fn present(&self, surface_texture: SurfaceTexture) {
-        self.present_with_damage(surface_texture, &[]);
+    pub fn present(&self, surface_texture: SurfaceTexture) -> SurfaceStatus {
+        self.present_with_damage(surface_texture, &[])
     }
 
     /// Like [`present`](Self::present), but with a hint of which regions changed since the last
@@ -394,10 +398,10 @@ impl Queue {
         &self,
         mut surface_texture: SurfaceTexture,
         damage_rects: &[wgt::Rect<u32>],
-    ) {
+    ) -> SurfaceStatus {
         surface_texture.presented = true;
         self.inner
-            .present_with_damage(&surface_texture.detail, damage_rects);
+            .present_with_damage(&surface_texture.detail, damage_rects)
     }
 
     /// Compact a BLAS, it must have had [`Blas::prepare_compaction_async`] called on it and had the

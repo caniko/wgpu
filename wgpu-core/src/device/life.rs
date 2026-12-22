@@ -144,16 +144,35 @@ pub enum WaitIdleError {
     Timeout,
 }
 
-impl WaitIdleError {
-    pub fn to_poll_error(&self) -> Option<wgt::PollError> {
-        match self {
-            WaitIdleError::Timeout => Some(wgt::PollError::Timeout),
-            &WaitIdleError::WrongSubmissionIndex(a, b) => {
-                Some(wgt::PollError::WrongSubmissionIndex(a, b))
+impl From<WaitIdleError> for wgt::PollError {
+    fn from(error: WaitIdleError) -> Self {
+        match error {
+            WaitIdleError::Timeout => Self::Timeout,
+            WaitIdleError::WrongSubmissionIndex(requested, successful) => {
+                Self::WrongSubmissionIndex(requested, successful)
             }
-            _ => None,
+            // Both HAL fence queries and waits invalidate the device on error.
+            WaitIdleError::Device(_) => Self::DeviceLost,
         }
     }
+}
+
+#[test]
+fn polling_distinguishes_loss_from_timeout() {
+    for cause in [DeviceError::Lost, DeviceError::OutOfMemory] {
+        assert!(matches!(
+            wgt::PollError::from(WaitIdleError::Device(cause)),
+            wgt::PollError::DeviceLost
+        ));
+    }
+    assert!(matches!(
+        wgt::PollError::from(WaitIdleError::Timeout),
+        wgt::PollError::Timeout
+    ));
+    assert!(matches!(
+        wgt::PollError::from(WaitIdleError::WrongSubmissionIndex(5, 3)),
+        wgt::PollError::WrongSubmissionIndex(5, 3)
+    ));
 }
 
 /// Resource tracking for a device.

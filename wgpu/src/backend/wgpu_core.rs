@@ -1769,17 +1769,12 @@ impl dispatch::DeviceInterface for CoreDevice {
         unsafe { self.wgpu_device.stop_graphics_debugger_capture() };
     }
 
-    fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
-        match self.wgpu_device.poll(poll_type) {
-            Ok(status) => Ok(status),
-            Err(err) => {
-                if let Some(poll_error) = err.to_poll_error() {
-                    return Err(poll_error);
-                }
+    fn is_lost(&self) -> bool {
+        !self.wgpu_device.is_valid()
+    }
 
-                handle_error_fatal(err, "Device::poll")
-            }
-        }
+    fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
+        self.wgpu_device.poll(poll_type).map_err(Into::into)
     }
 
     fn get_internal_counters(&self) -> crate::InternalCounters {
@@ -1961,22 +1956,26 @@ impl dispatch::QueueInterface for CoreQueue {
         (wgpu_blas.handle(), CoreBlas { wgpu_blas }.into())
     }
 
-    fn present(&self, detail: &dispatch::DispatchSurfaceOutputDetail) {
-        self.present_with_damage(detail, &[]);
+    fn present(&self, detail: &dispatch::DispatchSurfaceOutputDetail) -> crate::SurfaceStatus {
+        self.present_with_damage(detail, &[])
     }
 
     fn present_with_damage(
         &self,
         detail: &dispatch::DispatchSurfaceOutputDetail,
         damage_rects: &[wgt::Rect<u32>],
-    ) {
+    ) -> crate::SurfaceStatus {
         let detail = detail.as_core();
         match detail.wgpu_surface.present_with_damage(damage_rects) {
-            Ok(_status) => (),
+            Ok(status) => status,
+            Err(wgc::present::SurfaceError::Device(wgc::device::DeviceError::Lost)) => {
+                crate::SurfaceStatus::Lost
+            }
             Err(err) => {
                 self.wgpu_queue
                     .device()
                     .handle_error_nolabel(err, "Queue::present");
+                crate::SurfaceStatus::Validation
             }
         }
     }

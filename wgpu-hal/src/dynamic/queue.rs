@@ -2,7 +2,7 @@ use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
     DeviceError, DynCommandBuffer, DynFence, DynResource, DynSurface, DynSurfaceTexture,
-    FenceValue, Queue, SurfaceError,
+    FenceValue, PresentStatus, Queue, SurfaceError,
 };
 
 use super::DynResourceExt as _;
@@ -21,7 +21,7 @@ pub trait DynQueue: DynResource {
         surface: &dyn DynSurface,
         texture: Box<dyn DynSurfaceTexture>,
         damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), SurfaceError>;
+    ) -> Result<PresentStatus, SurfaceError>;
     /// Dynamic version of [Queue::get_timestamp_period]
     unsafe fn get_timestamp_period(&self) -> f32;
     /// Dynamic version of [Queue::wait_for_idle]
@@ -52,7 +52,7 @@ impl<Q: Queue + DynResource> DynQueue for Q {
         surface: &dyn DynSurface,
         texture: Box<dyn DynSurfaceTexture>,
         damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), SurfaceError> {
+    ) -> Result<PresentStatus, SurfaceError> {
         let surface = surface.expect_downcast_ref();
         unsafe { Q::present(self, surface, texture.unbox(), damage_rects) }
     }

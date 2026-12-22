@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
-use ash::{google, khr, vk};
+use ash::{ext, google, khr, vk};
 use wgpu_sync::{Mutex, MutexGuard};
 
 use crate::vulkan::{
@@ -275,51 +275,61 @@ impl Surface for NativeSurface {
             }
         };
 
-        let images = unsafe { functor.get_swapchain_images(raw) }
-            .map_err(crate::vulkan::map_host_device_oom_err)?;
-
-        // This fence is only used to throttle FIFO acquisition on Windows. It is very important to
-        // avoid bad frame pacing when the Vulkan driver is using a DXGI swapchain. See
-        // https://github.com/gfx-rs/wgpu/issues/8310 and
-        // https://github.com/gfx-rs/wgpu/issues/8354 for more details. In other present modes it
-        // only adds acquire latency, see https://github.com/gfx-rs/wgpu/issues/9559.
-        let fence = if cfg!(target_os = "windows")
-            && matches!(
-                config.present_mode,
-                wgt::PresentMode::Fifo | wgt::PresentMode::FifoRelaxed
-            ) {
-            let raw = unsafe {
-                device
-                    .shared
-                    .raw
-                    .create_fence(&vk::FenceCreateInfo::default(), None)
-                    .map_err(crate::vulkan::map_host_device_oom_err)?
-            };
-            Some(raw)
-        } else {
-            None
+        let creation_error = |error| {
+            unsafe { functor.destroy_swapchain(raw, None) };
+            crate::vulkan::map_host_device_oom_err(error)
         };
+        let images = unsafe { functor.get_swapchain_images(raw) }.map_err(creation_error)?;
+
+        // The presentation engine may still be signalling the acquire semaphore
+        // when a device is lost or an acquired image is discarded.
+        let fence = unsafe {
+            device
+                .shared
+                .raw
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(creation_error)?;
 
         // NOTE: It's important that we define the same number of acquire/present semaphores
         // as we will need to index into them with the image index.
-        let acquire_semaphores = (0..images.len())
-            .map(|i| {
-                SwapchainAcquireSemaphore::new(&device.shared, i)
-                    .map(Mutex::new)
-                    .map(Arc::new)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut acquire_semaphores = Vec::with_capacity(images.len());
+        for i in 0..images.len() {
+            let semaphore =
+                SwapchainAcquireSemaphore::new(&device.shared, i).inspect_err(|_| unsafe {
+                    device.shared.raw.destroy_fence(fence, None);
+                    functor.destroy_swapchain(raw, None);
+                })?;
+            acquire_semaphores.push(Arc::new(Mutex::new(semaphore)));
+        }
 
         let present_semaphores = (0..images.len())
-            .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))))
+            .map(|i| {
+                Arc::new(Mutex::new(SwapchainPresentSemaphores::new(
+                    &device.shared,
+                    i,
+                )))
+            })
             .collect::<Vec<_>>();
 
         Ok(Box::new(NativeSwapchain {
             raw,
             functor,
             device: Arc::clone(&device.shared),
+            presents: Vec::new(),
+            next_present: 0,
+            retirement: if device
+                .shared
+                .enabled_extensions
+                .contains(&ext::swapchain_maintenance1::NAME)
+            {
+                Retirement::Ready
+            } else {
+                Retirement::Unverified
+            },
             images,
             fence,
+            acquire_pending: false,
             pending_acquire: None,
             config: config.clone(),
             acquire_semaphores,
@@ -340,13 +350,28 @@ impl Surface for NativeSurface {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Ready,
+    Acquired,
+    Drained,
+    // Missing extension, discarded frame or failed present. Never treat a
+    // later successful present as evidence for the missing frame.
+    Unverified,
+}
+
 pub(crate) struct NativeSwapchain {
     raw: vk::SwapchainKHR,
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
     /// Fence used to wait on the acquired image.
-    fence: Option<vk::Fence>,
+    fence: vk::Fence,
+    acquire_pending: bool,
+    retirement: Retirement,
+    // Reuse fences in presentation order, not swapchain image order.
+    presents: Vec<vk::Fence>,
+    next_present: usize,
     /// The image index and suboptimal flag from a [`vkAcquireNextImageKHR`]
     /// call whose [`fence`] wait timed out.
     ///
@@ -419,60 +444,34 @@ impl Drop for NativeSwapchain {
     }
 }
 
-/// Destroy the swapchain semaphores that are no longer referenced by a live
-/// surface texture. A still-referenced semaphore is skipped, as the texture
-/// may still submit work using it.
-///
-/// The vectors are drained.
-fn destroy_swapchain_semaphores(
-    acquire_semaphores: &mut Vec<Arc<Mutex<SwapchainAcquireSemaphore>>>,
-    present_semaphores: &mut Vec<Arc<Mutex<SwapchainPresentSemaphores>>>,
-    device: &crate::vulkan::Device,
-) {
-    for semaphore in acquire_semaphores.drain(..) {
-        if let Some(mutex_removed) = Arc::into_inner(semaphore) {
-            let semaphore_removed = mutex_removed.into_inner();
-            unsafe { semaphore_removed.destroy(&device.shared.raw) };
-        }
-    }
-
-    for semaphore in present_semaphores.drain(..) {
-        if let Some(mutex_removed) = Arc::into_inner(semaphore) {
-            let semaphore_removed = mutex_removed.into_inner();
-            unsafe { semaphore_removed.destroy(&device.shared.raw) };
-        }
-    }
-}
-
 impl Swapchain for NativeSwapchain {
     unsafe fn release_resources(&mut self, device: &crate::vulkan::Device) {
         profiling::scope!("Swapchain::release_resources");
-        {
-            profiling::scope!("vkDeviceWaitIdle");
-            // We need to also wait until all presentation work is done. Because there is no way to portably wait until
-            // the presentation work is done, we are forced to wait until the device is idle.
-            let _ = unsafe {
-                device
-                    .shared
-                    .raw
-                    .device_wait_idle()
-                    .map_err(map_host_device_oom_and_lost_err)
-            };
-        };
-
-        if let Some(fence) = self.fence {
-            // An acquire that timed out left its fence signal pending.
-            if self.pending_acquire.take().is_some() {
-                let _ = unsafe { device.shared.raw.wait_for_fences(&[fence], true, u64::MAX) };
+        if self.retirement != Retirement::Drained {
+            // Rendering has finished (release_resources contract). Only legacy
+            // swapchains without a complete present-fence history need idle.
+            if self.retirement == Retirement::Unverified {
+                profiling::scope!("vkDeviceWaitIdle");
+                let _ = unsafe { device.shared.raw.device_wait_idle() };
             }
-            unsafe { device.shared.raw.destroy_fence(fence, None) }
+            // Even device idle cannot prove that the window system has signalled
+            // an acquire semaphore that the application never submitted.
+            let start = std::time::Instant::now();
+            if self.acquire_pending {
+                self.retire_fences(&[self.fence], start);
+            }
+            if !self.presents.is_empty() {
+                self.retire_fences(&self.presents, start);
+            }
+        }
+        unsafe { device.shared.raw.destroy_fence(self.fence, None) };
+        for fence in self.presents.drain(..) {
+            unsafe { device.shared.raw.destroy_fence(fence, None) };
         }
 
-        destroy_swapchain_semaphores(
-            &mut self.acquire_semaphores,
-            &mut self.present_semaphores,
-            device,
-        );
+        // A live texture may still hold the final reference after device loss.
+        self.acquire_semaphores.clear();
+        self.present_semaphores.clear();
     }
 
     unsafe fn acquire(
@@ -480,10 +479,29 @@ impl Swapchain for NativeSwapchain {
         timeout: Option<core::time::Duration>,
         fence: &crate::vulkan::Fence,
     ) -> Result<crate::AcquiredSurfaceTexture<crate::api::Vulkan>, crate::SurfaceError> {
-        let mut timeout_ns = match timeout {
-            Some(duration) => duration.as_nanos() as u64,
+        // Share one budget across the previous external signal, slot reuse,
+        // acquisition and (on Windows) frame pacing.
+        let start = std::time::Instant::now();
+        let remaining_ns = || match timeout {
+            Some(duration) => duration
+                .saturating_sub(start.elapsed())
+                .as_nanos()
+                .min(u128::from(u64::MAX - 1)) as u64,
             None => u64::MAX,
         };
+
+        if !self.wait_for_acquire(remaining_ns())? {
+            return Err(crate::SurfaceError::Timeout);
+        }
+        if self.retirement != Retirement::Unverified {
+            if let Some(&next) = self.presents.get(self.next_present) {
+                // Wait before acquiring, but reset only when actually presenting:
+                // acquisition itself can time out and be retried.
+                if !self.wait_fences(&[next], remaining_ns())? {
+                    return Err(crate::SurfaceError::Timeout);
+                }
+            }
+        }
 
         // AcquireNextImageKHR on Android (prior to Android 11) doesn't support timeouts
         // and will also log verbose warnings if tying to use a timeout.
@@ -494,9 +512,8 @@ impl Swapchain for NativeSwapchain {
         // https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-mainline-11.0.0_r45/vulkan/libvulkan/swapchain.cpp#1438
         //
         // Android 11 corresponds to an SDK_INT/ro.build.version.sdk of 30
-        if cfg!(target_os = "android") && self.device.instance.android_sdk_version < 30 {
-            timeout_ns = u64::MAX;
-        }
+        let legacy_android =
+            cfg!(target_os = "android") && self.device.instance.android_sdk_version < 30;
 
         let acquire_semaphore_arc = self.get_acquire_semaphore();
         // Nothing should be using this, so we don't block, but panic if we fail to lock.
@@ -520,70 +537,70 @@ impl Swapchain for NativeSwapchain {
         let completed = self.device.wait_for_fence(
             fence,
             acquire_semaphore_guard.previously_used_submission_index,
-            timeout_ns,
+            remaining_ns(),
         )?;
         if !completed {
             return Err(crate::SurfaceError::Timeout);
         }
 
-        let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
-
         // will block if no image is available
-        let acquired = match self.pending_acquire.take() {
+        let (index, suboptimal) = match self.pending_acquire.take() {
             // The last acquire timed out waiting on this image's fence.
-            Some(acquired) => Ok(acquired),
+            Some(acquired) => acquired,
             None => unsafe {
                 profiling::scope!("vkAcquireNextImageKHR");
-                self.functor.acquire_next_image(
+                let acquired = self.functor.acquire_next_image(
                     self.raw,
-                    timeout_ns,
+                    if legacy_android {
+                        u64::MAX
+                    } else {
+                        remaining_ns()
+                    },
                     acquire_semaphore_guard.acquire,
-                    acquire_fence,
-                )
+                    self.fence,
+                );
+                let image = match acquired {
+                    // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
+                    // See the comment in `map_present_result`.
+                    #[cfg(target_os = "android")]
+                    Ok((index, _)) => (index, false),
+                    #[cfg(not(target_os = "android"))]
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        return match error {
+                            // An exhausted shared budget makes this a zero-timeout poll.
+                            vk::Result::TIMEOUT | vk::Result::NOT_READY => {
+                                Err(crate::SurfaceError::Timeout)
+                            }
+                            vk::Result::ERROR_OUT_OF_DATE_KHR => Err(crate::SurfaceError::Outdated),
+                            vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
+                            // We don't use VK_EXT_full_screen_exclusive
+                            // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+                            other => Err(map_host_device_oom_and_lost_err(other).into()),
+                        };
+                    }
+                };
+                self.acquire_pending = true;
+                self.retirement = match self.retirement {
+                    Retirement::Ready | Retirement::Drained => Retirement::Acquired,
+                    Retirement::Acquired | Retirement::Unverified => Retirement::Unverified,
+                };
+                image
             },
         };
-        let (index, suboptimal) = match acquired {
-            // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
-            // See the comment in `Queue::present`.
-            #[cfg(target_os = "android")]
-            Ok((index, _)) => (index, false),
-            #[cfg(not(target_os = "android"))]
-            Ok(pair) => pair,
-            Err(error) => {
-                return match error {
-                    vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
-                    vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                        Err(crate::SurfaceError::Outdated)
-                    }
-                    vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
-                    // We don't use VK_EXT_full_screen_exclusive
-                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                    other => Err(map_host_device_oom_and_lost_err(other).into()),
-                };
+        // Preserve the Windows FIFO pacing workaround (#8310, #8354) without
+        // blocking on the new image in other present modes (#9559).
+        if cfg!(target_os = "windows")
+            && matches!(
+                self.config.present_mode,
+                wgt::PresentMode::Fifo | wgt::PresentMode::FifoRelaxed
+            )
+        {
+            self.pending_acquire = Some((index, suboptimal));
+            if !self.wait_for_acquire(remaining_ns())? {
+                return Err(crate::SurfaceError::Timeout);
             }
-        };
-
-        if let Some(fence) = self.fence {
-            unsafe {
-                // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
-                match self.device.raw.wait_for_fences(&[fence], true, timeout_ns) {
-                    Ok(()) => {}
-                    // The image is acquired, but the presentation engine
-                    // hasn't released it yet. Keep it for the next acquire,
-                    // since this fence and the acquire semaphore are still
-                    // pending.
-                    Err(vk::Result::TIMEOUT) => {
-                        self.pending_acquire = Some((index, suboptimal));
-                        return Err(crate::SurfaceError::Timeout);
-                    }
-                    Err(other) => return Err(map_host_device_oom_and_lost_err(other).into()),
-                }
-
-                self.device
-                    .raw
-                    .reset_fences(&[fence])
-                    .map_err(map_host_device_oom_and_lost_err)?;
-            }
+            self.pending_acquire = None;
         }
 
         drop(acquire_semaphore_guard);
@@ -630,7 +647,7 @@ impl Swapchain for NativeSwapchain {
         &mut self,
         _texture: crate::vulkan::SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
-        // TODO: Current implementation no-ops
+        self.retirement = Retirement::Unverified;
         Ok(())
     }
 
@@ -639,7 +656,7 @@ impl Swapchain for NativeSwapchain {
         queue: &crate::vulkan::Queue,
         texture: crate::vulkan::SurfaceTexture,
         damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), crate::SurfaceError> {
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
         let metadata = texture
             .metadata
             .as_any()
@@ -699,33 +716,55 @@ impl Swapchain for NativeSwapchain {
                 vk_info
             };
 
+        // A caller-supplied pNext chain may already carry its own present fence.
+        let tracked = self.retirement == Retirement::Acquired && self.next_present_chain.is_none();
+        self.retirement = Retirement::Unverified;
+        let mut fence_info;
+        let fences;
+        if tracked {
+            let fence = if let Some(&fence) = self.presents.get(self.next_present) {
+                unsafe { self.device.raw.reset_fences(&[fence]) }
+                    .map_err(map_host_device_oom_and_lost_err)?;
+                fence
+            } else {
+                let fence = unsafe {
+                    self.device
+                        .raw
+                        .create_fence(&vk::FenceCreateInfo::default(), None)
+                }
+                .map_err(map_host_device_oom_and_lost_err)?;
+                self.presents.push(fence);
+                fence
+            };
+            fences = [fence];
+            fence_info = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+            vk_info = vk_info.push_next(&mut fence_info);
+        }
+
         if let Some(chain) = self.next_present_chain.take() {
             // SAFETY: The contract on `Surface::set_next_present_chain()` keeps the chain
             // valid and unaliased until this present completes.
             vk_info.p_next = unsafe { chain.splice_into(vk_info.p_next) };
         }
 
-        let suboptimal = {
-            profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
-                match error {
-                    vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
-                    vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
-                    // We don't use VK_EXT_full_screen_exclusive
-                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                    _ => map_host_device_oom_and_lost_err(error).into(),
-                }
-            })?
-        };
-        if suboptimal {
-            // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
-            // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
-            // (i.e `VkSwapchainCreateInfoKHR::preTransform` not being equal to the current device orientation).
-            // This is always the case when the device orientation is anything other than the identity one, as we unconditionally use `VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR`.
-            #[cfg(not(target_os = "android"))]
-            log::debug!("Suboptimal present of frame {}", texture.index);
+        profiling::scope!("vkQueuePresentKHR");
+        let result = unsafe { self.functor.queue_present(queue.raw, &vk_info) };
+        // OOM does not enqueue the fence. Outdated/lost surfaces do enqueue it.
+        if tracked
+            && matches!(
+                result,
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            )
+        {
+            let unused = self.presents.swap_remove(self.next_present);
+            unsafe { self.device.raw.destroy_fence(unused, None) };
         }
-        Ok(())
+        let status = map_present_result(result)?;
+        if tracked {
+            self.retirement = Retirement::Ready;
+            self.next_present = (self.next_present + 1) % self.images.len();
+        }
+        Ok(status)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -737,7 +776,94 @@ impl Swapchain for NativeSwapchain {
     }
 }
 
+fn map_present_result(
+    result: Result<bool, vk::Result>,
+) -> Result<crate::PresentStatus, crate::SurfaceError> {
+    match result {
+        // Android 10+ returns SUBOPTIMAL on every rotated frame if preTransform
+        // is IDENTITY. Reconfiguring the same swapchain cannot fix that.
+        Ok(true) if !cfg!(target_os = "android") => Ok(crate::PresentStatus::Suboptimal),
+        Ok(_) => Ok(crate::PresentStatus::Good),
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Err(crate::SurfaceError::Outdated),
+        Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Err(crate::SurfaceError::Lost),
+        Err(error) => Err(map_host_device_oom_and_lost_err(error).into()),
+    }
+}
+
 impl NativeSwapchain {
+    fn retire_fences(&self, fences: &[vk::Fence], start: std::time::Instant) {
+        let timeout = if cfg!(target_os = "android") {
+            core::time::Duration::from_millis(500)
+                .saturating_sub(start.elapsed())
+                .as_nanos() as u64
+        } else {
+            u64::MAX
+        };
+        match unsafe { self.device.raw.wait_for_fences(fences, true, timeout) } {
+            Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {}
+            Err(error) => {
+                // No error channel remains at Drop. Destroying pending fences or
+                // unwinding into native window teardown would be unsound.
+                log::error!("Failed to retire swapchain fences: {error:?}");
+                std::process::abort();
+            }
+        }
+    }
+
+    fn wait_fences(
+        &self,
+        fences: &[vk::Fence],
+        timeout_ns: u64,
+    ) -> Result<bool, crate::DeviceError> {
+        match unsafe { self.device.raw.wait_for_fences(fences, true, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(error) => Err(map_host_device_oom_and_lost_err(error)),
+        }
+    }
+
+    pub(in crate::vulkan) fn drain(
+        &mut self,
+        device: &Arc<DeviceShared>,
+        timeout: core::time::Duration,
+    ) -> Result<bool, crate::SurfaceError> {
+        if !Arc::ptr_eq(&self.device, device)
+            || matches!(
+                self.retirement,
+                Retirement::Acquired | Retirement::Unverified
+            )
+        {
+            return Err(crate::SurfaceError::Other("Vulkan retirement unverified"));
+        }
+        let start = std::time::Instant::now();
+        let remaining = || {
+            timeout
+                .saturating_sub(start.elapsed())
+                .as_nanos()
+                .min(u128::from(u64::MAX - 1)) as u64
+        };
+        if !self.wait_for_acquire(remaining())?
+            || (!self.presents.is_empty() && !self.wait_fences(&self.presents, remaining())?)
+        {
+            return Ok(false);
+        }
+        self.retirement = Retirement::Drained;
+        Ok(true)
+    }
+
+    pub(crate) fn wait_for_acquire(&mut self, timeout_ns: u64) -> Result<bool, crate::DeviceError> {
+        if self.acquire_pending {
+            // wait_all must be true on some Android devices (#8769).
+            if !self.wait_fences(&[self.fence], timeout_ns)? {
+                return Ok(false);
+            }
+            unsafe { self.device.raw.reset_fences(&[self.fence]) }
+                .map_err(map_host_device_oom_and_lost_err)?;
+            self.acquire_pending = false;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn as_raw(&self) -> vk::SwapchainKHR {
         self.raw
     }
@@ -781,8 +907,8 @@ impl NativeSwapchain {
 }
 
 /// Semaphore used to acquire a swapchain image.
-#[derive(Debug)]
 struct SwapchainAcquireSemaphore {
+    device: Arc<DeviceShared>,
     /// A semaphore that is signaled when this image is safe for us to modify.
     ///
     /// When [`vkAcquireNextImageKHR`] returns the index of the next swapchain
@@ -830,8 +956,9 @@ struct SwapchainAcquireSemaphore {
 }
 
 impl SwapchainAcquireSemaphore {
-    fn new(device: &DeviceShared, index: usize) -> Result<Self, crate::DeviceError> {
+    fn new(device: &Arc<DeviceShared>, index: usize) -> Result<Self, crate::DeviceError> {
         Ok(Self {
+            device: Arc::clone(device),
             acquire: device
                 .new_binary_semaphore(&format!("SwapchainImageSemaphore: Index {index} acquire"))?,
             should_wait_for_acquire: true,
@@ -865,16 +992,18 @@ impl SwapchainAcquireSemaphore {
         // image, we can wait for it again.
         self.should_wait_for_acquire = true;
     }
+}
 
-    unsafe fn destroy(&self, device: &ash::Device) {
+impl Drop for SwapchainAcquireSemaphore {
+    fn drop(&mut self) {
         unsafe {
-            device.destroy_semaphore(self.acquire, None);
+            self.device.raw.destroy_semaphore(self.acquire, None);
         }
     }
 }
 
-#[derive(Debug)]
 struct SwapchainPresentSemaphores {
+    device: Arc<DeviceShared>,
     /// A pool of semaphores for ordering presentation after drawing.
     ///
     /// The first [`present_index`] semaphores in this vector are:
@@ -921,8 +1050,9 @@ struct SwapchainPresentSemaphores {
 }
 
 impl SwapchainPresentSemaphores {
-    pub fn new(frame_index: usize) -> Self {
+    fn new(device: &Arc<DeviceShared>, frame_index: usize) -> Self {
         Self {
+            device: Arc::clone(device),
             present: Vec::new(),
             present_index: 0,
             frame_index,
@@ -975,20 +1105,28 @@ impl SwapchainPresentSemaphores {
     fn get_present_wait_semaphores(&mut self) -> Vec<vk::Semaphore> {
         self.present[0..self.present_index].to_vec()
     }
+}
 
-    unsafe fn destroy(&self, device: &ash::Device) {
+impl Drop for SwapchainPresentSemaphores {
+    fn drop(&mut self) {
         unsafe {
             for sem in &self.present {
-                device.destroy_semaphore(*sem, None);
+                self.device.raw.destroy_semaphore(*sem, None);
             }
         }
     }
 }
 
-#[derive(Debug)]
 struct NativeSurfaceTextureMetadata {
     acquire_semaphores: Arc<Mutex<SwapchainAcquireSemaphore>>,
     present_semaphores: Arc<Mutex<SwapchainPresentSemaphores>>,
+}
+
+impl core::fmt::Debug for NativeSurfaceTextureMetadata {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NativeSurfaceTextureMetadata")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SurfaceTextureMetadata for NativeSurfaceTextureMetadata {
@@ -1034,4 +1172,30 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
             .get_submit_signal_semaphore(device)
             .map(SemaphoreType::Binary)
     }
+}
+
+#[test]
+fn present_distinguishes_reconfiguration_from_surface_loss() {
+    use crate::{PresentStatus, SurfaceError};
+
+    assert_eq!(map_present_result(Ok(false)), Ok(PresentStatus::Good));
+    let suboptimal = map_present_result(Ok(true)).unwrap();
+    if cfg!(target_os = "android") {
+        assert_eq!(suboptimal, PresentStatus::Good);
+    } else {
+        assert_eq!(suboptimal, PresentStatus::Suboptimal);
+    }
+    assert_eq!(
+        map_present_result(Err(vk::Result::ERROR_OUT_OF_DATE_KHR)),
+        Err(SurfaceError::Outdated)
+    );
+    assert_eq!(
+        map_present_result(Err(vk::Result::ERROR_SURFACE_LOST_KHR)),
+        Err(SurfaceError::Lost)
+    );
+    #[cfg(not(feature = "device_lost_panic"))]
+    assert_eq!(
+        map_present_result(Err(vk::Result::ERROR_DEVICE_LOST)),
+        Err(SurfaceError::Device(crate::DeviceError::Lost))
+    );
 }

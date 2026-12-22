@@ -209,6 +209,8 @@ impl crate::Adapter for super::Adapter {
                     pending_waits: Mutex::new(Vec::new()),
                     pending_signals: Mutex::new(Vec::new()),
                     relay: OnceCell::new(),
+                    active_fence: Default::default(),
+                    present_failed: Arc::default(),
                 }),
                 timestamp_period,
                 icb: icb.clone(),

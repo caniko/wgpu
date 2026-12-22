@@ -21,7 +21,6 @@ use objc2_metal::{
     MTLStencilDescriptor, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage, MTLTriangleFillMode, MTLVertexDescriptor, MTLVertexStepFunction,
 };
-use wgpu_sync::{Condvar, CondvarMutex};
 
 use super::{adapter::MAX_BUFFERS, conv, AttachmentInfo, PassthroughShader, ShaderModuleSource};
 use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
@@ -2229,7 +2228,7 @@ impl crate::Device for super::Device {
             None
         };
         Ok(super::Fence {
-            sync: Arc::new((CondvarMutex::new(0), Condvar::new())),
+            sync: Arc::default(),
             shared_event,
         })
     }
@@ -2239,7 +2238,7 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn get_fence_value(&self, fence: &super::Fence) -> DeviceResult<crate::FenceValue> {
-        Ok(fence.get_latest())
+        fence.sync.latest()
     }
     unsafe fn wait(
         &self,
@@ -2247,23 +2246,7 @@ impl crate::Device for super::Device {
         wait_value: crate::FenceValue,
         timeout: Option<core::time::Duration>,
     ) -> DeviceResult<bool> {
-        let (ref mutex, ref condvar) = *fence.sync;
-        let mut lock = mutex.lock();
-
-        if wait_value <= *lock {
-            return Ok(true);
-        }
-
-        if let Some(timeout) = timeout {
-            let result = condvar.wait_while_for(&mut lock, |value| *value < wait_value, timeout);
-            if result.timed_out() {
-                return Ok(*lock >= wait_value);
-            }
-        } else {
-            condvar.wait_while(&mut lock, |value| *value < wait_value);
-        }
-
-        Ok(true)
+        fence.sync.wait(Some(wait_value), timeout)
     }
 
     unsafe fn start_graphics_debugger_capture(&self) -> bool {

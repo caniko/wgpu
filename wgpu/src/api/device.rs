@@ -106,9 +106,19 @@ impl Device {
     /// receives it. `Queue`s can be shared between threads, so other threads
     /// could submit new work at any time.)
     ///
+    /// On native backends, a failed GPU wait or fence query returns
+    /// [`PollError::DeviceLost`](crate::PollError::DeviceLost), not a completed submission.
+    ///
     /// On the WebGPU backend, a call with [`PollType::Poll`] is a no-op since `Device`s are automatically polled. A call with [`PollType::Wait`] is not supported (always returns [`crate::PollError::CantWait`]).
     pub fn poll(&self, poll_type: PollType) -> Result<crate::PollStatus, crate::PollError> {
         self.inner.poll(poll_type.map_index(|s| s.index))
+    }
+
+    /// Whether loss or explicit destruction has been observed. This does not poll
+    /// the device or replace its loss callback. WebGPU reports loss asynchronously.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.inner.is_lost()
     }
 
     /// The [features][Features] which can be used on this device.

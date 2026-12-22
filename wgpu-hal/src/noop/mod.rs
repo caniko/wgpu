@@ -333,8 +333,8 @@ impl crate::Queue for Context {
         surface: &Context,
         texture: Resource,
         _damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), crate::SurfaceError> {
-        Ok(())
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
+        Ok(crate::PresentStatus::Good)
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {

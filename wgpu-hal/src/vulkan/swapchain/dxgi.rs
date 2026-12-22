@@ -1162,7 +1162,7 @@ impl Swapchain for DxgiSwapchain {
         _queue: &crate::vulkan::Queue,
         texture: crate::vulkan::SurfaceTexture,
         _damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), crate::SurfaceError> {
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
         let index = texture.index as usize;
         let vulkan_progress_value = self.buffers[index].sync.lock().vulkan_progress_value;
         let (sync_interval, present_flags_value) =
@@ -1213,7 +1213,7 @@ impl Swapchain for DxgiSwapchain {
         self.buffers[index].present_submit = present_value;
 
         present_result?;
-        Ok(())
+        Ok(crate::PresentStatus::Good)
     }
 
     fn as_any(&self) -> &dyn Any {

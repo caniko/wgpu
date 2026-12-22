@@ -1483,7 +1483,7 @@ impl crate::Queue for Queue {
         surface: &Surface,
         _texture: Texture,
         _damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), crate::SurfaceError> {
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
         let mut swapchain = surface.swap_chain.write();
         let sc = swapchain.as_mut().unwrap();
         sc.acquired_count -= 1;
@@ -1509,7 +1509,7 @@ impl crate::Queue for Queue {
         }
         sc.pending_present_count += 1;
 
-        Ok(())
+        Ok(crate::PresentStatus::Good)
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {

@@ -37,6 +37,25 @@ pub(crate) struct Presentation {
     pub(crate) acquired_texture: Option<Arc<resource::Texture>>,
 }
 
+impl Presentation {
+    pub(crate) fn destroy_acquired_texture(&mut self) {
+        // Other handles may keep the texture alive. Release its swapchain
+        // metadata even if the last handle outlives the surface.
+        if let Some(texture) = self.acquired_texture.take() {
+            texture.destroy();
+        }
+    }
+
+    fn take_acquired_texture(&mut self) -> Result<Arc<resource::Texture>, SurfaceError> {
+        self.device
+            .check_is_valid()
+            .inspect_err(|_| self.destroy_acquired_texture())?;
+        self.acquired_texture
+            .take()
+            .ok_or(SurfaceError::NothingToPresent)
+    }
+}
+
 #[derive(Clone, Debug, Error)]
 #[non_exhaustive]
 pub enum SurfaceError {
@@ -318,17 +337,16 @@ impl Surface {
     ) -> Result<Status, SurfaceError> {
         profiling::scope!("Surface::present");
 
-        let presentation = self.presentation.lock();
-        let present = match presentation.as_ref() {
+        let mut presentation = self.presentation.lock();
+        let present = match presentation.as_mut() {
             Some(present) => present,
             None => return Err(SurfaceError::NotConfigured),
         };
 
-        present.device.check_is_valid()?;
-        let queue = present
-            .device
-            .get_queue()
-            .ok_or(SurfaceError::Device(DeviceError::Lost))?;
+        let Some(queue) = present.device.get_queue() else {
+            present.destroy_acquired_texture();
+            return Err(SurfaceError::Device(DeviceError::Lost));
+        };
         drop(presentation);
 
         queue.present_with_damage(self, damage_rects)
@@ -368,10 +386,7 @@ impl Queue {
                 ))));
             }
 
-            let texture = present
-                .acquired_texture
-                .take()
-                .ok_or(SurfaceError::NothingToPresent)?;
+            let texture = present.take_acquired_texture()?;
 
             // hal requires damage rects to be non-empty and within the surface.
             let surface_rect = wgt::Rect {
@@ -391,7 +406,8 @@ impl Queue {
         // If the texture was never rendered to, clear it and transition to
         // PRESENT state before presenting.
         // Fixes <https://github.com/gfx-rs/wgpu/issues/6748>
-        self.prepare_surface_texture_for_present(&texture)?;
+        self.prepare_surface_texture_for_present(&texture)
+            .inspect_err(|_| texture.destroy())?;
 
         let device = &self.device;
 
@@ -417,7 +433,8 @@ impl Queue {
         };
 
         match result {
-            Ok(()) => Ok(Status::Good),
+            Ok(hal::PresentStatus::Good) => Ok(Status::Good),
+            Ok(hal::PresentStatus::Suboptimal) => Ok(Status::Suboptimal),
             Err(err) => match err {
                 hal::SurfaceError::Timeout => Ok(Status::Timeout),
                 hal::SurfaceError::Occluded => Ok(Status::Occluded),
@@ -455,14 +472,8 @@ impl Surface {
             None => return Err(SurfaceError::NotConfigured),
         };
 
+        let texture = present.take_acquired_texture()?;
         let device = &present.device;
-
-        device.check_is_valid()?;
-
-        let texture = present
-            .acquired_texture
-            .take()
-            .ok_or(SurfaceError::NothingToPresent)?;
 
         let mut exclusive_snatch_guard = device.snatchable_lock.write();
         let inner = texture

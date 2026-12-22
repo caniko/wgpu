@@ -2016,8 +2016,9 @@ impl crate::Queue for super::Queue {
         surface: &super::Surface,
         texture: super::Texture,
         damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), crate::SurfaceError> {
-        unsafe { surface.present(texture, &self.shared.context, damage_rects) }
+    ) -> Result<crate::PresentStatus, crate::SurfaceError> {
+        unsafe { surface.present(texture, &self.shared.context, damage_rects) }?;
+        Ok(crate::PresentStatus::Good)
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {

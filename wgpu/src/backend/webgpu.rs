@@ -992,6 +992,11 @@ fn future_request_device(
     result
         .map(|device| {
             let queue = device.queue();
+            let lost = Rc::new(Cell::new(false));
+            let reported = Rc::clone(&lost);
+            let on_loss = Closure::once(move |_: webgpu_sys::GpuDeviceLostInfo| reported.set(true));
+            let _ = device.lost().then(&on_loss);
+            on_loss.forget();
 
             // A `GPUDevice` is the first point at which we can empirically probe
             // which canvas formats this browser actually supports (see
@@ -1008,6 +1013,7 @@ fn future_request_device(
                 WebDevice {
                     inner: device,
                     ident: crate::cmp::Identifier::create(),
+                    lost,
                     error_scope_count: Rc::new(Cell::new(0)),
                     uncaptured_error_listener: Rc::new(RefCell::new(None)),
                     cached_properties: Rc::new(CachedProperties::default()),
@@ -1246,6 +1252,7 @@ pub struct WebDevice {
     ident: crate::cmp::Identifier,
     /// Current number of error scopes that have been pushed on the device.
     error_scope_count: Rc<Cell<u32>>,
+    lost: Rc<Cell<bool>>,
     /// The `uncapturederror` listener currently registered on the device, so
     /// that setting a new handler can unregister the previous one.
     uncaptured_error_listener: Rc<RefCell<Option<js_sys::Function>>>,
@@ -2923,6 +2930,10 @@ impl dispatch::DeviceInterface for WebDevice {
         // No capturing api in webgpu
     }
 
+    fn is_lost(&self) -> bool {
+        self.lost.get()
+    }
+
     fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
         match poll_type {
             wgt::PollType::Wait { .. } => Err(crate::PollError::CantWait),
@@ -2942,6 +2953,7 @@ impl dispatch::DeviceInterface for WebDevice {
     }
 
     fn destroy(&self) {
+        self.lost.set(true);
         self.inner.destroy();
     }
 }
@@ -3112,8 +3124,9 @@ impl dispatch::QueueInterface for WebQueue {
         unimplemented!("Raytracing not implemented for web")
     }
 
-    fn present(&self, _detail: &dispatch::DispatchSurfaceOutputDetail) {
+    fn present(&self, _detail: &dispatch::DispatchSurfaceOutputDetail) -> crate::SurfaceStatus {
         // Swapchain is presented automatically on the web.
+        crate::SurfaceStatus::Good
     }
 }
 impl Drop for WebQueue {

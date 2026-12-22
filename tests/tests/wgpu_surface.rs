@@ -113,6 +113,48 @@ mod native {
         config.height = 512;
         surface.configure(&device, &config);
 
+        let frame = draw_frame(&surface, &device, &queue);
+        let duplicate = frame.clone();
+        assert!(matches!(
+            queue.present(frame),
+            wgpu::SurfaceStatus::Good | wgpu::SurfaceStatus::Suboptimal
+        ));
+
+        // A failed present must report failure even when an error scope catches the error.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert_eq!(
+            queue.present_with_damage(duplicate, &[]),
+            wgpu::SurfaceStatus::Validation
+        );
+        assert!(matches!(
+            pollster::block_on(scope.pop()),
+            Some(wgpu::Error::Validation { .. })
+        ));
+
+        let frame = draw_frame(&surface, &device, &queue);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_millis(500)),
+            })
+            .unwrap();
+        // Hold on to a handle across loss, as a renderer retaining a view might.
+        #[cfg(target_os = "linux")]
+        let retained = frame.texture.clone();
+        device.destroy();
+        assert_eq!(queue.present(frame), wgpu::SurfaceStatus::Lost);
+        #[cfg(target_os = "linux")]
+        if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            // SAFETY: only check for a live handle; never use or destroy it.
+            assert!(unsafe { retained.as_hal::<wgpu::hal::vulkan::Api>() }.is_none());
+        }
+    }
+
+    fn draw_frame(
+        surface: &wgpu::Surface<'_>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> wgpu::SurfaceTexture {
         let current = surface.get_current_texture();
         // Suboptimal frames remain usable for this reconfiguration regression.
         let (wgpu::CurrentSurfaceTexture::Success(frame)
@@ -142,7 +184,7 @@ mod native {
             multiview_mask: None,
         });
         queue.submit(Some(enc.finish()));
-        queue.present(frame);
+        frame
     }
 
     pub fn main() {

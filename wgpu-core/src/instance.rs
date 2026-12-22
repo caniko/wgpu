@@ -896,9 +896,7 @@ impl Surface {
         let mut result = UserClosures::default();
         let mut device = None;
         if let Some(mut present) = presentation.take() {
-            if let Some(texture) = present.acquired_texture.take() {
-                texture.destroy();
-            }
+            present.destroy_acquired_texture();
 
             let user_callbacks;
             {
@@ -906,9 +904,17 @@ impl Surface {
                 let snatch_guard = present.device.snatchable_lock.read();
 
                 let result;
-                (user_callbacks, result) = present
-                    .device
-                    .maintain(wgt::PollType::wait_indefinitely(), snatch_guard);
+                (user_callbacks, result) = present.device.maintain(
+                    wgt::PollType::Wait {
+                        submission_index: None,
+                        timeout: cfg!(all(
+                            feature = "std",
+                            any(target_os = "android", target_os = "ios")
+                        ))
+                        .then_some(core::time::Duration::from_millis(500)),
+                    },
+                    snatch_guard,
+                );
                 match result {
                     Ok(_) => {}
                     Err(WaitIdleError::Device(_)) => {
@@ -919,9 +925,18 @@ impl Surface {
                         // However WebGL does not actually require you do this, so ignoring
                         // the failure is totally fine. See https://github.com/gfx-rs/wgpu/issues/7363
                     }
+                    #[cfg(all(feature = "std", any(target_os = "android", target_os = "ios")))]
                     Err(WaitIdleError::Timeout) => {
-                        unreachable!("wait_indefinitely() should never timeout")
+                        // The window may die as soon as Drop returns. Neither freeing in-use
+                        // resources nor unwinding through a native lifecycle callback is safe.
+                        log::error!("GPU work still in flight at mobile surface destruction");
+                        std::process::abort();
                     }
+                    #[cfg(not(all(
+                        feature = "std",
+                        any(target_os = "android", target_os = "ios")
+                    )))]
+                    Err(WaitIdleError::Timeout) => unreachable!("no timeout was requested"),
                     Err(WaitIdleError::WrongSubmissionIndex(_, _)) => {
                         unreachable!("no submission index was provided")
                     }

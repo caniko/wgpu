@@ -1190,13 +1190,11 @@ impl Device {
         // `current_finished_submission` is read, so it could be on either side of the
         // target, and the queue can also become empty before `Queue::maintain`
         // computes `queue_empty`.
-        //
-        // We report as accurately as we can with the information available. In
-        // particular, when our wait timed out but `queue_empty` comes back `true`, we
-        // report `WaitSucceeded` if `current_finished_submission` reached the target,
-        // and `Timeout` if it didn't. We don't want to risk reporting `QueueEmpty`
-        // without actually having seen that the target submission is retired.
-        let result = if queue_empty && wait_succeeded != Some(false) {
+        // A present may follow the target submission on Metal. A completed
+        // submission alone cannot turn that present's timeout into success.
+        let result = if wait_succeeded == Some(false) {
+            Err(WaitIdleError::Timeout)
+        } else if queue_empty {
             if let Some(wait_submission_index) = wait_submission_index {
                 // Sanity-check that we don't report `QueueEmpty` without
                 // reaching the target submission index.

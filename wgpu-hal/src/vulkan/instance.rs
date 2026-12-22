@@ -318,6 +318,13 @@ impl super::Instance {
 
         // VK_KHR_surface
         extensions.push(khr::surface::NAME);
+        if instance_extensions
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(khr::get_surface_capabilities2::NAME))
+        {
+            extensions.push(khr::get_surface_capabilities2::NAME);
+            extensions.push(ext::surface_maintenance1::NAME);
+        }
 
         // Platform-specific WSI extensions
         if cfg!(all(
@@ -724,7 +731,7 @@ impl super::Instance {
                     },
                 };
                 return Ok(super::Surface {
-                    swapchain: RwLock::new(None),
+                    swapchain: Arc::new(RwLock::new(None)),
                     inner: Box::new(super::swapchain::DxgiSurface::new(
                         Arc::clone(&self.shared),
                         target,
@@ -799,7 +806,7 @@ impl super::Instance {
             crate::vulkan::swapchain::NativeSurface::from_vk_surface_khr(self, surface, hwnd);
 
         super::Surface {
-            swapchain: RwLock::new(None),
+            swapchain: Arc::new(RwLock::new(None)),
             inner: Box::new(native_surface),
         }
     }
@@ -1329,8 +1336,13 @@ impl crate::Surface for super::Surface {
             unsafe { old.release_resources(device) };
         }
 
-        let swapchain = unsafe { self.inner.create_swapchain(device, config, old)? };
-        *swap_chain = Some(swapchain);
+        let swapchain = unsafe { self.inner.create_swapchain(device, config, old) };
+        let mut surfaces = device.shared.surfaces.lock();
+        let slot = Arc::downgrade(&self.swapchain);
+        surfaces.retain(|other| other.strong_count() != 0 && !other.ptr_eq(&slot));
+        // A failed reconfiguration has already retired the old swapchain.
+        *swap_chain = Some(swapchain?);
+        surfaces.push(slot);
 
         Ok(())
     }
@@ -1339,6 +1351,12 @@ impl crate::Surface for super::Surface {
         if let Some(mut sc) = self.swapchain.write().take() {
             // SAFETY: `unconfigure`'s contract guarantees there are no resources derived from the swapchain in use.
             unsafe { sc.release_resources(device) };
+            let slot = Arc::downgrade(&self.swapchain);
+            device
+                .shared
+                .surfaces
+                .lock()
+                .retain(|other| !other.ptr_eq(&slot));
         }
     }
 

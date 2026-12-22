@@ -93,7 +93,7 @@ pub(super) trait Swapchain: Send + Sync + 'static {
         queue: &super::Queue,
         texture: crate::vulkan::SurfaceTexture,
         damage_rects: &[wgt::Rect<u32>],
-    ) -> Result<(), crate::SurfaceError>;
+    ) -> Result<crate::PresentStatus, crate::SurfaceError>;
 
     /// Allows downcasting to the concrete type.
     fn as_any(&self) -> &dyn Any;
